@@ -10,8 +10,9 @@ A Bazi (八字) four-pillar chart calculator and analysis app, built with Flutte
 - **干支直入**: already know the 八字? Enter the four pillars directly (月柱/时柱 options auto-derived via 五虎遁/五鼠遁) and the app reverse-searches 1900-2049 for matching solar dates — no 干支历 lookup needed
 - **五行力量**: weighted element scoring (hidden-stem proportions, 月令 weighting, 旺相休囚死) with 身强/身弱/中和 verdict
 - **岁运**: full 大运 → 流年 → 流月 → 流日 drill-down timeline (jieqi-bounded months)
-- **命理分析**: weighted rule engine (SQLite via drift) with partial-match scoring across 整体命局/财富/事业/学历/婚姻/健康, rules sourced from 渊海子平, 子平真诠, 三命通会
-- **AI 深度分析**: 格局法 pattern detection (格局/用神/特殊场景 like 财破印, 伤官见官, 比劫合官), matches analogous real-world example cases, and prompts Gemini or OpenRouter for a 4-category reading (事业财富/婚姻感情/学习发展/健康) at whole-life, 大运, 流年, 流月, or 流日 scope — monthly readings forecast concrete events with likely trigger days (应期), daily readings give event likelihood plus 宜忌 advice. Results cached locally.
+- **起盘**: paste 「坤造 癸丑 丁巳 癸丑 辛酉」 or 「1973年5月17日 18:14 男」, or use the form; recent charts stay one tap away
+- **命理条文**: weighted rule engine (SQLite via drift) with partial-match scoring across 整体命局/财富/事业/学历/婚姻/健康, rules sourced from 渊海子平, 子平真诠, 三命通会
+- **AI 解读与提问**: ask freely without waiting for the analysis, and judge each answer (应验/未应验) in place, which files it in 案例库; 格局法 pattern detection (格局/用神/特殊场景 like 财破印, 伤官见官, 比劫合官), matches analogous real-world example cases, and prompts Gemini or OpenRouter for a 4-category reading (事业财富/婚姻感情/学习发展/健康) at whole-life, 大运, 流年, 流月, or 流日 scope — monthly readings forecast concrete events with likely trigger days (应期), daily readings give event likelihood plus 宜忌 advice. Results cached locally.
 
 ## AI setup (bring your own free key)
 

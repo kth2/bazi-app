@@ -73,7 +73,7 @@ void main() {
 
     expect(find.text('案例库'), findsOneWidget);
     expect(find.text('还没有保存的案例'), findsOneWidget);
-    expect(find.textContaining('存为案例'), findsOneWidget);
+    expect(find.textContaining('就会自动存到这里'), findsOneWidget);
   });
 
   testWidgets('a saved case shows its scope, structure and review state',

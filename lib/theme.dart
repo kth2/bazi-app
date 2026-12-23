@@ -16,6 +16,11 @@ const Map<String, Color> kElementColors = {
   '水': Color(0xFF1565C0),
 };
 
+/// A light tint for a [Card], made opaque. A translucent card lets its own
+/// shadow show through and turns a muddy grey.
+Color cardTint(Color color, double alpha) =>
+    Color.alphaBlend(color.withValues(alpha: alpha), Colors.white);
+
 ThemeData buildAppTheme() {
   final base = ThemeData(
     useMaterial3: true,

@@ -315,6 +315,7 @@ class CaseRecord {
     String? title,
     List<PredictedClaim>? claims,
     String? outcomeNote,
+    String? aiText,
     DateTime? lastReviewedAt,
   }) =>
       CaseRecord(
@@ -327,7 +328,7 @@ class CaseRecord {
         ruleRevision: ruleRevision,
         structureSummary: structureSummary,
         claims: claims ?? this.claims,
-        aiText: aiText,
+        aiText: aiText ?? this.aiText,
         outcomeNote: outcomeNote ?? this.outcomeNote,
         createdAt: createdAt,
         reviewDueAt: reviewDueAt,
@@ -557,16 +558,24 @@ class CaseRecord {
   ///
   /// A single-case export and a whole-journal export use the same envelope, so
   /// the two are interchangeable to anything reading them back.
-  static Map<String, dynamic> exportEnvelope(List<CaseRecord> records) => {
+  ///
+  /// [customRules] travels along in a whole-journal backup, so moving to a
+  /// new phone does not lose the adopted 条例.
+  static Map<String, dynamic> exportEnvelope(List<CaseRecord> records,
+          {Map<String, dynamic>? customRules}) =>
+      {
         'format': 'bazi-app.cases',
         'version': 1,
         'exportedAt': DateTime.now().toIso8601String(),
         'count': records.length,
         'cases': [for (final r in records) r.toJson()],
+        'customRules': ?customRules,
       };
 
-  static String encodeExport(List<CaseRecord> records) =>
-      const JsonEncoder.withIndent('  ').convert(exportEnvelope(records));
+  static String encodeExport(List<CaseRecord> records,
+          {Map<String, dynamic>? customRules}) =>
+      const JsonEncoder.withIndent('  ')
+          .convert(exportEnvelope(records, customRules: customRules));
 
   static String encodeClaims(List<PredictedClaim> claims) =>
       jsonEncode([for (final c in claims) c.toJson()]);

@@ -1,13 +1,18 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/engine/birth_text_parser.dart';
+import '../../core/engine/chart_service.dart';
 import '../../core/engine/ganzhi_date_finder.dart';
 import '../../core/models/birth_input.dart';
+import '../../core/storage/recent_charts.dart';
 import '../../providers/birth_input_provider.dart';
 import '../../providers/case_provider.dart';
+import '../../providers/recent_charts_provider.dart';
 import '../../theme.dart';
 import '../cases/case_list_page.dart';
 import '../chart/chart_page.dart';
+import '../settings/settings_sheet.dart';
 
 /// How the birth moment is entered: by calendar date (default) or by the
 /// four pillars directly (干支历), for users who already know their 八字.
@@ -44,8 +49,18 @@ class _InputPageState extends ConsumerState<InputPage> {
   List<GanZhiCandidate>? _candidates; // null = not searched yet
   bool _searching = false;
 
+  final _pasteController = TextEditingController();
+
+  /// Bumped when the form is filled from outside, so the dropdowns — which
+  /// read their value only once — are rebuilt with the new one.
+  int _formRevision = 0;
+
+  /// What the pasted text was read as, or why it could not be.
+  String? _pasteNote;
+
   @override
   void dispose() {
+    _pasteController.dispose();
     _longitudeController.dispose();
     super.dispose();
   }
@@ -85,11 +100,90 @@ class _InputPageState extends ConsumerState<InputPage> {
     _openChart(input);
   }
 
-  void _openChart(BirthInput input) {
+  Future<void> _openChart(BirthInput input) async {
+    // A 农历 date can be picked that does not exist (三十 in a 29-day month, a
+    // 闰月 that year lacks). Find out here, where it can be corrected, rather
+    // than on a blank chart page.
+    final String bazi;
+    try {
+      bazi = ChartService.compute(input).baziString;
+    } catch (_) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(input.calendarType == CalendarType.lunar
+              ? '这个农历日期不存在，请核对日期和闰月'
+              : '无法为这个日期排盘，请核对')));
+      return;
+    }
+    FocusScope.of(context).unfocus();
     ref.read(birthInputProvider.notifier).state = input;
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const ChartPage()),
-    );
+    Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => const ChartPage()));
+    await ref
+        .read(recentChartStoreProvider)
+        .add(RecentChart(input: input, baziString: bazi));
+    if (mounted) ref.invalidate(recentChartsProvider);
+  }
+
+  /// Fills the form from pasted text. Opens the chart straight away only when
+  /// nothing is left to choose: one matching date and a stated gender.
+  Future<void> _readPasted() async {
+    final parsed = BirthTextParser.parse(_pasteController.text);
+    if (parsed.isEmpty) {
+      setState(() => _pasteNote =
+          '没认出八字或日期。可以写成「坤造 癸丑 丁巳 癸丑 辛酉」或「1973年5月17日 18:14 男」。');
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    final genderNote = parsed.gender == null ? '没写男女，请先核对下面的性别。' : '';
+
+    final d = parsed.date;
+    if (d != null) {
+      setState(() {
+        _mode = d.calendar == CalendarType.lunar
+            ? _EntryMode.lunar
+            : _EntryMode.solar;
+        _year = d.year;
+        _month = d.month;
+        _day = d.day;
+        _isLeapMonth = d.isLeapMonth;
+        if (d.hour != null) {
+          _hour = d.hour!;
+          _minute = d.minute;
+        }
+        _gender = parsed.gender ?? _gender;
+        _formRevision++;
+        _pasteNote = '已填入下方。'
+            '${d.hour == null ? '没写出生时间，请补上。' : ''}'
+            '$genderNote核对后点「排盘」。';
+      });
+      return;
+    }
+
+    final p = parsed.pillars!;
+    setState(() {
+      _mode = _EntryMode.ganZhi;
+      _yearPillar = p[0];
+      _monthPillarIndex =
+          GanZhiDateFinder.monthPillarsFor(p[0][0]).indexOf(p[1]);
+      _dayPillar = p[2];
+      _hourPillarIndex =
+          GanZhiDateFinder.hourPillarsFor(p[2][0]).indexOf(p[3]);
+      _gender = parsed.gender ?? _gender;
+      _formRevision++;
+      _pasteNote = '识别为 ${p.join(' ')}，正在查找日期…';
+    });
+    await _searchGanZhi();
+    if (!mounted) return;
+    final found = _candidates ?? const <GanZhiCandidate>[];
+    if (found.length == 1 && parsed.gender != null) {
+      setState(() => _pasteNote = null);
+      _useCandidate(found.single);
+      return;
+    }
+    setState(() => _pasteNote = found.isEmpty
+        ? '识别为 ${p.join(' ')}，但 1900-2049 年间没有这样的日期，请核对。'
+        : '识别为 ${p.join(' ')}。$genderNote'
+            '${found.length > 1 ? '有 ${found.length} 个日期符合，请选一个：' : '点下面的日期排盘：'}');
   }
 
   Future<void> _searchGanZhi() async {
@@ -113,8 +207,15 @@ class _InputPageState extends ConsumerState<InputPage> {
       longitude: longitude,
     );
     if (!mounted) return;
+    // The search runs to 2049; a date still to come is only worth offering
+    // when nothing in the past fits.
+    final now = DateTime.now();
+    final past = [
+      for (final c in found)
+        if (DateTime(c.year, c.month, c.day).isBefore(now)) c,
+    ];
     setState(() {
-      _candidates = found;
+      _candidates = past.isEmpty ? found : past;
       _searching = false;
     });
   }
@@ -155,12 +256,19 @@ class _InputPageState extends ConsumerState<InputPage> {
               ),
             );
           }),
+          IconButton(
+            icon: const Icon(Icons.settings_outlined),
+            tooltip: 'AI 设置',
+            onPressed: () => showAiSettingsSheet(context),
+          ),
         ],
       ),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            ..._buildPaste(),
+            ..._buildRecent(),
             _sectionLabel('历法'),
             SegmentedButton<_EntryMode>(
               segments: const [
@@ -171,6 +279,7 @@ class _InputPageState extends ConsumerState<InputPage> {
               selected: {_mode},
               onSelectionChanged: (s) => setState(() {
                 _mode = s.first;
+                _pasteNote = null;
                 if (_mode != _EntryMode.lunar) _isLeapMonth = false;
               }),
             ),
@@ -181,17 +290,7 @@ class _InputPageState extends ConsumerState<InputPage> {
               ..._buildDateFields(),
             const SizedBox(height: 20),
             _sectionLabel('性别'),
-            SegmentedButton<Gender>(
-              segments: const [
-                ButtonSegment(value: Gender.male, label: Text('男')),
-                ButtonSegment(value: Gender.female, label: Text('女')),
-              ],
-              selected: {_gender},
-              onSelectionChanged: (s) => setState(() {
-                _gender = s.first;
-                _candidates = null;
-              }),
-            ),
+            _genderPicker(),
             const SizedBox(height: 20),
             _sectionLabel('出生地点（用于真太阳时）'),
             _dropdown<CityPreset>(
@@ -229,9 +328,16 @@ class _InputPageState extends ConsumerState<InputPage> {
                             strokeWidth: 2, color: kPaperCream))
                     : const Icon(Icons.search),
                 label: Text(_searching ? '查找中…' : '查找匹配日期'),
-                onPressed: _searching ? null : _searchGanZhi,
+                onPressed: _searching
+                    ? null
+                    : () {
+                        _pasteNote = null;
+                        _searchGanZhi();
+                      },
               ),
-              if (_candidates != null) ...[
+              // When the search came from pasted text the matches are listed
+              // up there, next to what was typed.
+              if (_candidates != null && _pasteNote == null) ...[
                 const SizedBox(height: 16),
                 ..._buildCandidateList(),
               ],
@@ -246,6 +352,87 @@ class _InputPageState extends ConsumerState<InputPage> {
       ),
     );
   }
+
+  List<Widget> _buildPaste() => [
+        TextField(
+          controller: _pasteController,
+          minLines: 1,
+          maxLines: 4,
+          decoration: InputDecoration(
+            labelText: '粘贴八字或生日',
+            hintText: '坤造 癸丑 丁巳 癸丑 辛酉',
+            suffixIcon: Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: TextButton(
+                onPressed: _searching ? null : _readPasted,
+                child: const Text('识别'),
+              ),
+            ),
+          ),
+          onSubmitted: (_) => _readPasted(),
+        ),
+        if (_pasteNote != null) ...[
+          const SizedBox(height: 8),
+          Text(_pasteNote!, style: const TextStyle(fontSize: 13, height: 1.5)),
+          if (_mode == _EntryMode.ganZhi &&
+              (_candidates?.isNotEmpty ?? false)) ...[
+            const SizedBox(height: 8),
+            _genderPicker(),
+            const SizedBox(height: 8),
+            for (final c in _candidates!) _candidateTile(c),
+          ],
+        ],
+        const SizedBox(height: 16),
+      ];
+
+  List<Widget> _buildRecent() {
+    final recent = ref.watch(recentChartsProvider).valueOrNull ?? const [];
+    if (recent.isEmpty) return const [];
+    return [
+      _sectionLabel('最近看过'),
+      Wrap(
+        spacing: 8,
+        children: [
+          for (final r in recent.take(6))
+            InputChip(
+              label: Text('${r.baziString} '
+                  '${r.input.gender == Gender.male ? '男' : '女'}'),
+              onPressed: () => _openChart(r.input),
+              deleteButtonTooltipMessage: '移除',
+              onDeleted: () async {
+                await ref.read(recentChartStoreProvider).remove(r);
+                if (mounted) ref.invalidate(recentChartsProvider);
+              },
+            ),
+        ],
+      ),
+      const SizedBox(height: 20),
+    ];
+  }
+
+  Widget _genderPicker() => SizedBox(
+        width: double.infinity,
+        child: SegmentedButton<Gender>(
+          segments: const [
+            ButtonSegment(value: Gender.male, label: Text('男')),
+            ButtonSegment(value: Gender.female, label: Text('女')),
+          ],
+          selected: {_gender},
+          // The matching dates do not depend on gender, so they stay listed.
+          onSelectionChanged: (s) => setState(() => _gender = s.first),
+        ),
+      );
+
+  Widget _candidateTile(GanZhiCandidate c) => Card(
+        child: ListTile(
+          leading: const Icon(Icons.event_available, color: kPrimaryRed),
+          title: Text('公历 ${c.solarLabel}',
+              style: const TextStyle(fontWeight: FontWeight.w600)),
+          subtitle: Text(c.baziString),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => _useCandidate(c),
+        ),
+      );
 
   List<Widget> _buildDateFields() {
     final years = List.generate(150, (i) => 1900 + i);
@@ -337,7 +524,7 @@ class _InputPageState extends ConsumerState<InputPage> {
         '直接输入已知的八字四柱，无需查干支历。月柱/时柱选项随年干/日干自动遁出，'
         '查找会列出 1900-2049 年间所有符合的公历日期。',
         style: TextStyle(
-            fontSize: 12, color: kInkBlack.withValues(alpha: 0.55)),
+            fontSize: 12, color: kInkBlack.withValues(alpha: 0.65)),
       ),
       const SizedBox(height: 12),
       Row(
@@ -418,20 +605,10 @@ class _InputPageState extends ConsumerState<InputPage> {
       Text(
         '时辰内的具体时刻按时辰正中推算，如已知准确时间可改用公历输入。',
         style:
-            TextStyle(fontSize: 12, color: kInkBlack.withValues(alpha: 0.55)),
+            TextStyle(fontSize: 12, color: kInkBlack.withValues(alpha: 0.65)),
       ),
       const SizedBox(height: 8),
-      for (final c in cs)
-        Card(
-          child: ListTile(
-            leading: const Icon(Icons.event_available, color: kPrimaryRed),
-            title: Text('公历 ${c.solarLabel}',
-                style: const TextStyle(fontWeight: FontWeight.w600)),
-            subtitle: Text(c.baziString),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => _useCandidate(c),
-          ),
-        ),
+      for (final c in cs) _candidateTile(c),
     ];
   }
 
@@ -454,6 +631,9 @@ class _InputPageState extends ConsumerState<InputPage> {
     required ValueChanged<T> onChanged,
   }) {
     return DropdownButtonFormField<T>(
+      // The length matters for 日: going from 31 January to February leaves
+      // 31 selected in a list that no longer has it.
+      key: ValueKey('$label$_formRevision/${items.length}'),
       initialValue: value,
       decoration: InputDecoration(labelText: label),
       items: [

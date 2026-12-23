@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -136,6 +137,22 @@ class AiService {
     if (!settings.isConfigured) {
       throw const AiException('尚未设置 API Key，请先在设置中填入。');
     }
+    // Every failure leaves here as an AiException a person can act on. A
+    // dropped connection used to escape as a raw ClientException, which the
+    // pages showed verbatim and the 条例 backtest did not catch at all.
+    try {
+      return await _dispatch(prompt, settings, temperature);
+    } on TimeoutException {
+      throw const AiException('等了两分钟仍没有回应，请稍后再试，或在设置里换一个模型。');
+    } on http.ClientException {
+      throw const AiException('连不上 AI 服务，请检查网络（部分地区需要代理）后再试。');
+    } on FormatException {
+      throw const AiException('AI 服务返回了无法识别的内容，请再试一次，或换一个模型。');
+    }
+  }
+
+  Future<String> _dispatch(
+      String prompt, AiSettings settings, double? temperature) {
     switch (settings.provider) {
       case 'openrouter':
         return _openAiCompatible(
@@ -213,8 +230,7 @@ class AiService {
         )
         .timeout(const Duration(seconds: 120));
     if (resp.statusCode != 200) {
-      throw AiException('Gemini 请求失败 (${resp.statusCode})：'
-          '${_shorten(utf8.decode(resp.bodyBytes))}');
+      throw _httpError('Gemini', resp);
     }
     final json = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
     final text = (((json['candidates'] as List?)?.firstOrNull
@@ -287,8 +303,7 @@ class AiService {
         )
         .timeout(const Duration(seconds: 120));
     if (resp.statusCode != 200) {
-      throw AiException('$providerName 请求失败 (${resp.statusCode})：'
-          '${_shorten(utf8.decode(resp.bodyBytes))}');
+      throw _httpError(providerName, resp);
     }
     final json = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
     final text = ((json['choices'] as List?)?.firstOrNull
@@ -325,6 +340,28 @@ class AiService {
       throw const AiException('模型列表为空');
     }
     return result;
+  }
+
+  /// What went wrong and what to do about it, instead of the provider's raw
+  /// JSON. The status code stays in the text: it is what to quote when
+  /// asking for help, and the backtest looks for 429 to decide on a retry.
+  static AiException _httpError(String provider, http.Response resp) {
+    final code = resp.statusCode;
+    final body = utf8.decode(resp.bodyBytes, allowMalformed: true);
+    final badKey = code == 401 ||
+        code == 403 ||
+        (code == 400 && body.contains('API key'));
+    final hint = switch (code) {
+      _ when body.contains('location is not supported') =>
+        '你所在的地区不支持此服务，请在「AI 设置」换一个服务。',
+      _ when badKey => 'API Key 无效或没有权限，请到「AI 设置」检查。',
+      402 => '账户余额不足，请充值或在「AI 设置」里换一个免费模型。',
+      404 => '找不到这个模型，可能已下架，请到「AI 设置」重新选择。',
+      429 => '请求太频繁或今日免费额度已用完，请过几分钟再试，或换一个模型。',
+      >= 500 => '服务方暂时繁忙，请稍后再试。',
+      _ => _shorten(body),
+    };
+    return AiException('$provider 请求失败 ($code)：$hint');
   }
 
   static String _normalizeBase(String url) {

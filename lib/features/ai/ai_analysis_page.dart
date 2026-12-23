@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/analysis/bazi_analysis_service.dart';
 import '../../core/analysis/reasoning_report.dart';
+import '../../core/cases/case_backup.dart';
+import '../../core/cases/case_journal.dart';
 import '../../core/cases/case_record.dart';
 import '../../core/models/chart_result.dart';
 import '../../providers/ai_provider.dart';
@@ -14,33 +17,59 @@ import '../../services/ai_service.dart';
 import '../../theme.dart';
 import '../cases/case_detail_page.dart';
 import '../settings/settings_sheet.dart';
+import 'answer_card.dart';
 
-/// AI deep analysis for 整体命局 / 大运 / 流年 / 流月 / 流日 —
-/// 4 life categories.
+/// AI reading for 整体命局 / 大运 / 流年 / 流月 / 流日: free-form questions,
+/// and an analysis in four life categories.
+///
+/// The two are independent. Asking used to wait behind the analysis, so a
+/// quota error on something nobody asked for also blocked the question.
 class AiAnalysisPage extends ConsumerStatefulWidget {
   final DecadeData? decade;
   final FlowYearData? year;
   final FlowMonthData? month;
   final FlowDayData? day;
 
-  const AiAnalysisPage({super.key, this.decade, this.year, this.month, this.day});
+  /// Whether to run the four-part analysis on opening. Off when the user came
+  /// to ask: it costs an AI call, and a button on the page still offers it.
+  final bool autoAnalyze;
+
+  const AiAnalysisPage({
+    super.key,
+    this.decade,
+    this.year,
+    this.month,
+    this.day,
+    this.autoAnalyze = true,
+  });
 
   @override
   ConsumerState<AiAnalysisPage> createState() => _AiAnalysisPageState();
 }
 
 class _AiAnalysisPageState extends ConsumerState<AiAnalysisPage> {
-  Future<ScopedAnalysis>? _future;
-
   final _questionController = TextEditingController();
-  final List<CustomAnswer> _answers = [];
+
+  /// Newest first.
+  final List<AnswerEntry> _answers = [];
   bool _asking = false;
+  String? _qaError;
+
+  bool _analyzing = false;
+  ScopedAnalysis? _latest;
+  Object? _analysisError;
+
+  /// Bumped when answers are re-read, so their cards rebuild from scratch.
+  int _revision = 0;
+
+  /// The case this page's answers live in, once there is one.
+  String? _caseId;
   bool _savingCase = false;
 
-  /// Set once the analysis resolves, so the 存为案例 action knows what to
-  /// snapshot without reaching back into the FutureBuilder.
-  ScopedAnalysis? _latest;
-  String? _qaError;
+  /// Held rather than read on demand: feedback typed just before leaving is
+  /// saved while the page is being disposed, when `ref` can no longer be used.
+  late final CaseJournal _journal =
+      CaseJournal(ref.read(caseRepositoryProvider));
 
   String get _scopeTitle => BaziAnalysisService.scopeLabel(
         decade: widget.decade,
@@ -52,13 +81,51 @@ class _AiAnalysisPageState extends ConsumerState<AiAnalysisPage> {
   @override
   void initState() {
     super.initState();
-    _start();
+    _journal;
+    if (widget.autoAnalyze) _analyze();
+    _loadEarlier();
   }
 
   @override
   void dispose() {
     _questionController.dispose();
     super.dispose();
+  }
+
+  Future<int> _ruleRevision() async =>
+      (await ref.read(customRuleStoreProvider).load()).revision;
+
+  /// Questions already asked about this chart and scope, so coming back
+  /// continues the conversation instead of starting from an empty page.
+  Future<void> _loadEarlier() async {
+    final chart = ref.read(chartResultProvider);
+    if (chart == null) return;
+    try {
+      final existing = await _journal.find(
+        baziString: chart.baziString,
+        gender: chart.input.gender,
+        scopeLabel: _scopeTitle,
+        engineVersion: BaziAnalysisService.kEngineVersion,
+        ruleRevision: await _ruleRevision(),
+      );
+      if (existing == null || !mounted) return;
+      setState(() {
+        _caseId = existing.id;
+        final shown = {for (final a in _answers) a.question};
+        _answers.addAll([
+          for (final c in existing.claims.reversed)
+            if (c.kind == ClaimKind.qa && !shown.contains(c.title))
+              AnswerEntry(
+                question: c.title,
+                answer: c.detail,
+                verdict: c.verdict,
+                note: c.note,
+              ),
+        ]);
+      });
+    } catch (_) {
+      // Earlier answers are a convenience; the page works without them.
+    }
   }
 
   Future<void> _ask() async {
@@ -85,127 +152,108 @@ class _AiAnalysisPageState extends ConsumerState<AiAnalysisPage> {
       );
       if (!mounted) return;
       setState(() {
-        _answers.insert(0, ans);
+        // Asking again moves the earlier entry to the top, verdict and all.
+        final i = _answers.indexWhere((a) => a.question == ans.question);
+        final entry = i >= 0
+            ? _answers.removeAt(i)
+            : AnswerEntry(question: ans.question, answer: ans.answer);
+        _answers.insert(0, entry);
         _questionController.clear();
-        _asking = false;
       });
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _qaError = '$e';
-        _asking = false;
-      });
+      if (mounted) setState(() => _qaError = '$e');
+    } finally {
+      if (mounted) setState(() => _asking = false);
     }
   }
 
-  void _start() {
+  Future<void> _analyze() async {
     final chart = ref.read(chartResultProvider);
-    if (chart == null) return;
+    if (chart == null || _analyzing) return;
     final service = ref.read(baziAnalysisServiceProvider);
     setState(() {
+      _analyzing = true;
+      _analysisError = null;
       _latest = null;
-      _future = () async {
-        final rules = await ref.read(rulesProvider.future);
-        if (widget.day != null) {
-          return service.analyzeLiuRi(chart, rules, widget.decade!,
-              widget.year!, widget.month!, widget.day!);
-        }
-        if (widget.month != null) {
-          return service.analyzeLiuYue(
-              chart, rules, widget.decade!, widget.year!, widget.month!);
-        }
-        if (widget.year != null) {
-          return service.analyzeLiuNian(
-              chart, rules, widget.decade!, widget.year!);
-        }
-        if (widget.decade != null) {
-          return service.analyzeDaYun(chart, rules, widget.decade!);
-        }
-        return service.analyzeLife(chart, rules);
-      }()
-        ..then((a) {
-          if (mounted) setState(() => _latest = a);
-        }).ignore();
     });
+    try {
+      final rules = await ref.read(rulesProvider.future);
+      final a = await (widget.day != null
+          ? service.analyzeLiuRi(chart, rules, widget.decade!, widget.year!,
+              widget.month!, widget.day!)
+          : widget.month != null
+              ? service.analyzeLiuYue(chart, rules, widget.decade!,
+                  widget.year!, widget.month!)
+              : widget.year != null
+                  ? service.analyzeLiuNian(
+                      chart, rules, widget.decade, widget.year!)
+                  : widget.decade != null
+                      ? service.analyzeDaYun(chart, rules, widget.decade!)
+                      : service.analyzeLife(chart, rules));
+      if (mounted) setState(() => _latest = a);
+    } catch (e) {
+      if (mounted) setState(() => _analysisError = e);
+    } finally {
+      if (mounted) setState(() => _analyzing = false);
+    }
   }
 
   Future<void> _refresh() async {
     final chart = ref.read(chartResultProvider);
     if (chart != null) await BaziAnalysisService.clearCacheFor(chart);
-    _start();
+    await _analyze();
   }
 
-  /// The Q&A shown on this page, oldest first.
-  ///
-  /// [_answers] is newest-first for display; a saved record reads better in
-  /// the order the conversation actually happened.
-  List<(String, String)> get _qaPairs =>
-      [for (final a in _answers.reversed) (a.question, a.answer)];
-
-  /// Snapshots this reading into the case journal so its outcome can be
-  /// filled in once the period has passed.
-  Future<void> _saveCase(ScopedAnalysis analysis) async {
-    if (_savingCase) return;
+  /// Puts this page into the journal: the analysis if there is one, and
+  /// [questions] (every question on the page by default).
+  Future<({CaseRecord record, bool created, int addedQa})?> _store(
+      {List<AnswerEntry>? questions}) async {
     final chart = ref.read(chartResultProvider);
-    if (chart == null) return;
-    setState(() => _savingCase = true);
-    try {
-      final repo = ref.read(caseRepositoryProvider);
-      final ruleRevision =
-          (await ref.read(customRuleStoreProvider).load()).revision;
-      final found = await repo.findExisting(
-        baziString: chart.baziString,
-        gender: chart.input.gender,
-        scopeLabel: _scopeTitle,
-      );
-      // Merge only into a case made by the same program. An answer given
-      // under engine v12 or 条例 revision 3 appended to a v11 case would be
-      // scored as v11's — the per-version statistics depend on this.
-      final existing = found != null &&
-              found.engineVersion == BaziAnalysisService.kEngineVersion &&
-              found.ruleRevision == ruleRevision
-          ? found
-          : null;
-      if (existing != null) {
-        // Questions are often asked after the case was saved, so a repeat
-        // save merges the new ones in rather than reporting a duplicate and
-        // silently dropping them.
-        final merged = existing.withQa(_qaPairs);
-        final added = merged.claims.length - existing.claims.length;
-        if (added > 0) await repo.save(merged);
-        if (!mounted) return;
-        _snack(
-          added > 0
-              ? '已补记 $added 条问答到此案例'
-              : '此命局的「$_scopeTitle」已在案例库中',
-          existing.id,
-        );
-        return;
-      }
-
-      final rules = await ref.read(rulesProvider.future);
-      final report = ReasoningReport.build(
+    if (chart == null) return null;
+    final rules = await ref.read(rulesProvider.future);
+    final revision = await _ruleRevision();
+    final list = questions ?? _answers.reversed.toList();
+    final result = await _journal.record(
+      report: () => ReasoningReport.build(
         chart,
         rules,
         decade: widget.decade,
         year: widget.year,
         month: widget.month,
         day: widget.day,
+      ),
+      input: chart.input,
+      baziString: chart.baziString,
+      scopeLabel: _scopeTitle,
+      engineVersion: BaziAnalysisService.kEngineVersion,
+      ruleRevision: revision,
+      aiText: _latest?.rawText ?? '',
+      qa: [for (final a in list) (a.question, a.answer)],
+    );
+    if (result.created) CaseBackup.requestPersistence().ignore();
+    if (mounted) setState(() => _caseId = result.record.id);
+    return result;
+  }
+
+  Future<void> _saveCase() async {
+    if (_savingCase) return;
+    setState(() => _savingCase = true);
+    try {
+      final r = await _store();
+      if (r == null || !mounted) return;
+      setState(() {
+        for (final a in _answers) {
+          a.saved = true;
+        }
+      });
+      _snack(
+        r.created
+            ? '已存入案例库，待此${_dueHint(r.record)}后回填实际结果'
+            : r.addedQa > 0
+                ? '已补记 ${r.addedQa} 条问答到此案例'
+                : '此命局的「$_scopeTitle」已在案例库中',
+        r.record.id,
       );
-      final record = CaseRecord.fromReport(
-        report,
-        id: 'case_${DateTime.now().microsecondsSinceEpoch}',
-        title: '${chart.baziString} · $_scopeTitle',
-        scopeLabel: _scopeTitle,
-        engineVersion: BaziAnalysisService.kEngineVersion,
-        ruleRevision: ruleRevision,
-        aiText: analysis.rawText,
-        reviewDueAt: CaseRecord.scopeEndOf(report.context),
-        qa: _qaPairs,
-      );
-      await repo.save(record);
-      if (!mounted) return;
-      _snack('已存入案例库，待此${_dueHint(record)}后回填实际结果', record.id);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -213,6 +261,49 @@ class _AiAnalysisPageState extends ConsumerState<AiAnalysisPage> {
     } finally {
       if (mounted) setState(() => _savingCase = false);
     }
+  }
+
+  /// Records a verdict or feedback on one answer, saving the case first if
+  /// this is the first thing kept from the page.
+  Future<void> _judge(AnswerEntry a, {ClaimVerdict? verdict, String? note}) async {
+    try {
+      var id = _caseId;
+      if (!a.saved || id == null) {
+        id = (await _store(questions: [a]))?.record.id;
+        if (id == null) return;
+        a.saved = true;
+      }
+      await _journal.judge(id, a.question, verdict: verdict, note: note);
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('保存失败：$e')));
+    }
+  }
+
+  /// Verdicts can be changed on the case page too, so re-read them on return.
+  Future<void> _openCase() async {
+    final id = _caseId;
+    if (id == null) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => CaseDetailPage(caseId: id)),
+    );
+    if (!mounted) return;
+    final r = await _journal.store.byId(id);
+    if (!mounted) return;
+    setState(() {
+      _revision++;
+      for (final a in _answers) {
+        final c = r?.claims
+            .where((c) => c.id == CaseRecord.qaIdFor(a.question))
+            .firstOrNull;
+        a.saved = c != null;
+        a.verdict = c?.verdict ?? ClaimVerdict.unverified;
+        a.note = c?.note ?? '';
+      }
+      if (r == null) _caseId = null;
+    });
   }
 
   String _dueHint(CaseRecord r) {
@@ -238,230 +329,277 @@ class _AiAnalysisPageState extends ConsumerState<AiAnalysisPage> {
     );
   }
 
+  Future<void> _copy(String text) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已复制'), duration: Duration(seconds: 1)));
+  }
+
   @override
   Widget build(BuildContext context) {
     final chart = ref.watch(chartResultProvider);
-    if (chart == null || _future == null) {
+    if (chart == null) {
       return const Scaffold(body: Center(child: Text('尚未排盘')));
     }
 
     return Scaffold(
       appBar: AppBar(
-        title: Text('AI 深度分析 · $_scopeTitle'),
+        title: Text('AI 解读 · $_scopeTitle'),
         actions: [
-          IconButton(
-            icon: _savingCase
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2, color: Colors.white),
-                  )
-                : const Icon(Icons.bookmark_add_outlined),
-            tooltip: '存为案例（含问答，日后回填实际结果）',
-            onPressed:
-                _latest == null || _savingCase ? null : () => _saveCase(_latest!),
-          ),
-          IconButton(
-            icon: const Icon(Icons.refresh),
-            tooltip: '重新分析',
-            onPressed: _refresh,
+          // Shown once they can do something: greyed out on this red bar they
+          // read as smudges.
+          if (_latest != null || _answers.isNotEmpty)
+            IconButton(
+              icon: _savingCase
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                          strokeWidth: 2, color: Colors.white),
+                    )
+                  : const Icon(Icons.bookmark_add_outlined),
+              tooltip: '存为案例（含问答，日后回填实际结果）',
+              onPressed: _savingCase ? null : _saveCase,
+            ),
+          if (_latest != null)
+            IconButton(
+              icon: const Icon(Icons.refresh),
+              tooltip: '重新分析',
+              onPressed: _refresh,
+            ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(12),
+        children: [
+          Text('${chart.baziString} · '
+              '${chart.input.gender.name == 'male' ? '男命' : '女命'}',
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                  fontSize: 15, fontWeight: FontWeight.w600)),
+          _buildQaSection(),
+          ..._buildAnalysis(),
+          const SizedBox(height: 8),
+          Padding(
+            padding: const EdgeInsets.all(8),
+            child: Text(
+              '内容由 AI 参考古典命理与真实案例生成，仅供参考。',
+              style: TextStyle(
+                  fontSize: 12, color: kInkBlack.withValues(alpha: 0.6)),
+              textAlign: TextAlign.center,
+            ),
           ),
         ],
       ),
-      body: FutureBuilder<ScopedAnalysis>(
-        future: _future,
-        builder: (context, snap) {
-          if (snap.connectionState != ConnectionState.done) {
-            return const Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  CircularProgressIndicator(),
-                  SizedBox(height: 16),
-                  Text('命理师批算中，请稍候…'),
-                ],
-              ),
-            );
-          }
-          if (snap.hasError) {
-            final err = snap.error;
-            final needsKey =
-                err is AiException && err.message.contains('API Key');
-            return Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text('$err', textAlign: TextAlign.center),
-                    const SizedBox(height: 16),
-                    if (needsKey)
-                      FilledButton(
-                        onPressed: () async {
-                          await showAiSettingsSheet(context);
-                          _start();
-                        },
-                        child: const Text('前往设置 API Key'),
-                      )
-                    else
-                      FilledButton(onPressed: _start, child: const Text('重试')),
-                  ],
-                ),
-              ),
-            );
-          }
-          final a = snap.data!;
-          final sections = <(String, String)>[
-            ('一、事业财富', a.careerWealth),
-            ('二、婚姻感情', a.marriage),
-            ('三、学习/发展', a.studyGrowth),
-            ('四、健康分析', a.health),
-          ];
-          return ListView(
-            padding: const EdgeInsets.all(12),
-            children: [
-              if (a.patternSummary.isNotEmpty)
-                Card(
-                  color: kPrimaryRed.withValues(alpha: 0.05),
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Text(a.patternSummary,
-                        style: const TextStyle(
-                            fontSize: 13, fontWeight: FontWeight.w600)),
-                  ),
-                ),
-              _buildQaSection(),
-              for (final (title, body) in sections)
-                if (body.isNotEmpty)
-                  Card(
-                    margin: const EdgeInsets.only(top: 12),
-                    child: Padding(
-                      padding: const EdgeInsets.all(14),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(title,
-                              style: const TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w700,
-                                  color: kPrimaryRed)),
-                          const SizedBox(height: 8),
-                          SelectableText(body,
-                              style:
-                                  const TextStyle(fontSize: 14, height: 1.7)),
-                        ],
-                      ),
-                    ),
-                  ),
-              const SizedBox(height: 8),
-              Padding(
-                padding: const EdgeInsets.all(8),
-                child: Text(
-                  '本分析由 AI 参考古典命理与真实案例生成，仅供参考。',
-                  style: TextStyle(
-                      fontSize: 11, color: kInkBlack.withValues(alpha: 0.4)),
-                  textAlign: TextAlign.center,
-                ),
-              ),
-            ],
-          );
-        },
-      ),
     );
   }
+
+  List<Widget> _buildAnalysis() {
+    Widget card(List<Widget> children) => Card(
+          margin: const EdgeInsets.only(top: 12),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(children: children),
+          ),
+        );
+
+    if (_analyzing) {
+      return [
+        card(const [
+          CircularProgressIndicator(),
+          SizedBox(height: 14),
+          Text('正在写四项分析，约需半分钟…\n可以先在上面提问，不必等它',
+              textAlign: TextAlign.center, style: TextStyle(height: 1.6)),
+        ]),
+      ];
+    }
+
+    final err = _analysisError;
+    if (err != null) {
+      final needsSettings = err is AiException && err.message.contains('设置');
+      return [
+        card([
+          Text('$err', textAlign: TextAlign.center),
+          const SizedBox(height: 14),
+          if (needsSettings) ...[
+            FilledButton(
+              onPressed: () async {
+                await showAiSettingsSheet(context);
+                await _analyze();
+              },
+              child: const Text('打开 AI 设置'),
+            ),
+            const SizedBox(height: 8),
+          ],
+          OutlinedButton(
+              onPressed: _analyze, child: const Text('重试')),
+        ]),
+      ];
+    }
+
+    final a = _latest;
+    if (a == null) {
+      return [
+        card([
+          const Text('四项分析：事业财富、婚姻感情、学习发展、健康',
+              textAlign: TextAlign.center),
+          const SizedBox(height: 12),
+          OutlinedButton.icon(
+            onPressed: _analyze,
+            icon: const Icon(Icons.auto_awesome, size: 18),
+            label: const Text('生成四项分析'),
+          ),
+        ]),
+      ];
+    }
+
+    final sections = <(String, String)>[
+      ('一、事业财富', a.careerWealth),
+      ('二、婚姻感情', a.marriage),
+      ('三、学习/发展', a.studyGrowth),
+      ('四、健康分析', a.health),
+    ];
+    return [
+      if (a.patternSummary.isNotEmpty)
+        Card(
+          margin: const EdgeInsets.only(top: 12),
+          color: cardTint(kPrimaryRed, 0.05),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Text(a.patternSummary,
+                style: const TextStyle(
+                    fontSize: 13, height: 1.6, fontWeight: FontWeight.w600)),
+          ),
+        ),
+      for (final (title, body) in sections)
+        if (body.isNotEmpty)
+          Card(
+            margin: const EdgeInsets.only(top: 12),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 6, 6, 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(title,
+                            style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: kPrimaryRed)),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.copy, size: 18),
+                        tooltip: '复制$title',
+                        onPressed: () => _copy('$title\n$body'),
+                      ),
+                    ],
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: SelectableText(body,
+                        style: const TextStyle(fontSize: 15, height: 1.7)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+    ];
+  }
+
+  /// Starting points for someone who does not know what to ask.
+  List<String> get _suggestions => switch ((widget.year, widget.decade)) {
+        (final y?, _) => [
+            '${y.year}年财运如何？是进财还是破财？',
+            '${y.year}年工作会有变动吗？',
+            '${y.year}年感情婚姻如何？',
+            '${y.year}年要注意哪些健康问题？',
+          ],
+        (_, final d?) => [
+            '${d.ganZhi}运财运如何？哪几年最好？',
+            '${d.ganZhi}运事业会往上走吗？',
+            '${d.ganZhi}运感情婚姻如何？',
+          ],
+        _ => const [
+            '这个八字的层次如何？',
+            '适合上班还是自己做生意？',
+            '婚姻如何？什么时候结婚？',
+            '一生哪步大运最好？',
+          ],
+      };
 
   /// Free-form question input + accumulated answers.
   Widget _buildQaSection() {
     return Card(
       margin: const EdgeInsets.only(top: 12),
-      color: kGoldAccent.withValues(alpha: 0.06),
+      color: cardTint(kGoldAccent, 0.08),
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                const Icon(Icons.psychology_alt, size: 20, color: kPrimaryRed),
-                const SizedBox(width: 6),
-                Text('向 AI 提问（针对本$_scopeTitle）',
-                    style: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                        color: kPrimaryRed)),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Text(
-              '可问具体事件、择日、多选判断等。例如：'
-              '「甲辰年最可能发生哪件事？1读博毕业 2感情重挫 3官非牢狱 4双亲离世」',
-              style: TextStyle(
-                  fontSize: 12, color: kInkBlack.withValues(alpha: 0.55)),
-            ),
+            Text('问 AI（$_scopeTitle）',
+                style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: kPrimaryRed)),
             const SizedBox(height: 10),
             TextField(
               controller: _questionController,
               minLines: 2,
-              maxLines: 5,
+              maxLines: 6,
               textInputAction: TextInputAction.newline,
               decoration: const InputDecoration(
-                hintText: '输入你的问题…',
-                border: OutlineInputBorder(),
+                hintText: '输入问题，选择题可整段粘贴',
               ),
             ),
-            const SizedBox(height: 10),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                icon: _asking
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(
-                            strokeWidth: 2, color: kPaperCream))
-                    : const Icon(Icons.send),
-                label: Text(_asking ? '命理师推演中…' : '提问'),
-                onPressed: _asking ? null : _ask,
-              ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final q in _suggestions)
+                  ActionChip(
+                    label: Text(q, style: const TextStyle(fontSize: 12)),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () =>
+                        setState(() => _questionController.text = q),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            FilledButton.icon(
+              icon: _asking
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                          strokeWidth: 2, color: kPaperCream))
+                  : const Icon(Icons.send),
+              label: Text(_asking ? '推演中…' : '提问'),
+              onPressed: _asking ? null : _ask,
             ),
             if (_qaError != null) ...[
               const SizedBox(height: 10),
               Text(_qaError!,
                   style: const TextStyle(fontSize: 13, color: kPrimaryRed)),
+              if (_qaError!.contains('设置'))
+                TextButton(
+                  onPressed: () => showAiSettingsSheet(context),
+                  child: const Text('打开 AI 设置'),
+                ),
             ],
-            for (final ans in _answers) ...[
+            for (final a in _answers) ...[
               const SizedBox(height: 14),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(10),
-                  border:
-                      Border.all(color: kInkBlack.withValues(alpha: 0.12)),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Icon(Icons.help_outline,
-                            size: 16, color: kGoldAccent),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(ans.question,
-                              style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700)),
-                        ),
-                      ],
-                    ),
-                    const Divider(height: 16),
-                    SelectableText(ans.answer,
-                        style: const TextStyle(fontSize: 14, height: 1.7)),
-                  ],
-                ),
+              AnswerCard(
+                key: ValueKey('$_revision ${a.question}'),
+                entry: a,
+                onVerdict: (v) => _judge(a, verdict: v),
+                onNote: (t) => _judge(a, note: t),
+                onCopy: () => _copy('${a.question}\n\n${a.answer}'),
+                onOpenCase: _openCase,
               ),
             ],
           ],
