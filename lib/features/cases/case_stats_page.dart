@@ -879,7 +879,7 @@ class _CaveatCard extends StatelessWidget {
     ];
 
     return Card(
-      color: kInkBlack.withValues(alpha: 0.03),
+      color: cardTint(kInkBlack, 0.03),
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Column(

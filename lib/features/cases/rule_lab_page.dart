@@ -228,7 +228,7 @@ class _RuleLabPageState extends ConsumerState<RuleLabPage> {
       padding: const EdgeInsets.all(12),
       children: [
         Card(
-          color: kInkBlack.withValues(alpha: 0.03),
+          color: cardTint(kInkBlack, 0.03),
           child: Padding(
             padding: const EdgeInsets.all(14),
             child: Text(

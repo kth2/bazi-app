@@ -33,7 +33,7 @@ class AnalysisPage extends ConsumerWidget {
       length: kAnalysisCategories.length,
       child: Scaffold(
         appBar: AppBar(
-          title: Text('命理分析 · ${chart.baziString}'),
+          title: Text('命理条文 · ${chart.baziString}'),
           bottom: TabBar(
             isScrollable: true,
             tabAlignment: TabAlignment.center,
@@ -49,7 +49,7 @@ class AnalysisPage extends ConsumerWidget {
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
               child: FilledButton.icon(
                 icon: const Icon(Icons.auto_awesome),
-                label: const Text('AI 深度分析（整体命局）'),
+                label: const Text('AI 解读与提问'),
                 onPressed: () => Navigator.of(context).push(
                   MaterialPageRoute(builder: (_) => const AiAnalysisPage()),
                 ),

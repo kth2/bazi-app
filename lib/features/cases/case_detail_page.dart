@@ -61,7 +61,7 @@ class _CaseDetailPageState extends ConsumerState<CaseDetailPage> {
         _outcome.text = r.outcomeNote;
         _title.text = r.title;
         for (final c in r.claims) {
-          _notes[c.id] = TextEditingController(text: c.note);
+          (_notes[c.id] ??= TextEditingController()).text = c.note;
         }
       }
     });
@@ -141,15 +141,24 @@ class _CaseDetailPageState extends ConsumerState<CaseDetailPage> {
   /// questions there. Answers saved from it join this case only if the
   /// engine version and 条例 revision still match; otherwise they start a
   /// new case, so they are scored against the program that gave them.
-  void _openScope(CaseRecord r) {
+  Future<void> _openScope(CaseRecord r) async {
     final scope =
         CaseReplay.scopeOf(ChartService.compute(r.input), r.scopeLabel);
     if (scope == null) return;
+    // Settle this page first: the AI page writes to the same case.
+    if (_dirty) await _save();
+    if (!mounted) return;
     ref.read(birthInputProvider.notifier).state = r.input;
-    Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) =>
-          AiAnalysisPage(decade: scope.decade, year: scope.year),
+    await Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => AiAnalysisPage(
+        decade: scope.decade,
+        year: scope.year,
+        autoAnalyze: false,
+      ),
     ));
+    // Questions asked and judged there are now part of this case. Without
+    // re-reading, the next save here would write the old copy back over them.
+    if (mounted) await _load();
   }
 
   Future<void> _pickActualDate(PredictedClaim claim) async {
@@ -216,6 +225,33 @@ class _CaseDetailPageState extends ConsumerState<CaseDetailPage> {
     }
   }
 
+  /// Asked on the way out with unsaved changes, which used to vanish.
+  Future<void> _confirmLeave() async {
+    final choice = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('回填还没保存'),
+        content: const Text('要保存再离开吗？'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('不保存')),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('保存并离开')),
+        ],
+      ),
+    );
+    if (choice == null || !mounted) return; // tapped outside: stay
+    if (choice) await _save();
+    if (!mounted) return;
+    setState(() => _dirty = false);
+    // The pop has to wait for PopScope to rebuild as poppable.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) Navigator.of(context).pop();
+    });
+  }
+
   Future<void> _confirmDelete() async {
     final ok = await showDialog<bool>(
       context: context,
@@ -237,7 +273,10 @@ class _CaseDetailPageState extends ConsumerState<CaseDetailPage> {
     if (ok != true) return;
     await ref.read(caseRepositoryProvider).delete(widget.caseId);
     if (!mounted) return;
-    Navigator.of(context).pop();
+    setState(() => _dirty = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) Navigator.of(context).pop();
+    });
   }
 
   @override
@@ -256,7 +295,22 @@ class _CaseDetailPageState extends ConsumerState<CaseDetailPage> {
       byKind.putIfAbsent(c.kind, () => []).add(c);
     }
 
-    return Scaffold(
+    final qa = byKind[ClaimKind.qa] ?? const <PredictedClaim>[];
+    final engineKinds = [
+      for (final k in ClaimKind.values)
+        if (k != ClaimKind.qa && byKind[k] != null) k,
+    ];
+
+    Widget kindLabel(ClaimKind kind) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Text(kind.label,
+              style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  color: kPrimaryRed)),
+        );
+
+    final scaffold = Scaffold(
       appBar: AppBar(
         title: Text(r.title.isEmpty ? '案例回填' : r.title),
         actions: [
@@ -300,18 +354,35 @@ class _CaseDetailPageState extends ConsumerState<CaseDetailPage> {
             onChanged: (_) => setState(() => _dirty = true),
           ),
           const SizedBox(height: 16),
-          for (final kind in ClaimKind.values)
-            if (byKind[kind] != null) ...[
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Text(kind.label,
+          // The question someone actually asked comes first. The engine's own
+          // ten-odd claims fold away behind it — they used to sit on top, so
+          // settling one answer meant scrolling past all of them.
+          if (qa.isNotEmpty) ...[
+            kindLabel(ClaimKind.qa),
+            for (final claim in qa) _claimCard(claim),
+          ],
+          if (engineKinds.isNotEmpty)
+            if (qa.isEmpty)
+              for (final kind in engineKinds) ...[
+                kindLabel(kind),
+                for (final claim in byKind[kind]!) _claimCard(claim),
+              ]
+            else
+              ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                shape: const Border(),
+                title: Text('引擎推演条目（${r.claims.length - qa.length} 条，可不填）',
                     style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                        color: kPrimaryRed)),
+                        fontSize: 15, fontWeight: FontWeight.w700)),
+                children: [
+                  for (final kind in engineKinds) ...[
+                    Align(
+                        alignment: Alignment.centerLeft,
+                        child: kindLabel(kind)),
+                    for (final claim in byKind[kind]!) _claimCard(claim),
+                  ],
+                ],
               ),
-              for (final claim in byKind[kind]!) _claimCard(claim),
-            ],
           const SizedBox(height: 16),
           const Text('本期实际情况总述',
               style:
@@ -346,12 +417,20 @@ class _CaseDetailPageState extends ConsumerState<CaseDetailPage> {
         ],
       ),
     );
+
+    return PopScope(
+      canPop: !_dirty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _confirmLeave();
+      },
+      child: scaffold,
+    );
   }
 
   Widget _header(CaseRecord r) {
     final rate = r.hitRate;
     return Card(
-      color: kPrimaryRed.withValues(alpha: 0.05),
+      color: cardTint(kPrimaryRed, 0.05),
       child: Padding(
         padding: const EdgeInsets.all(12),
         child: Column(
@@ -391,7 +470,7 @@ class _CaseDetailPageState extends ConsumerState<CaseDetailPage> {
               const SizedBox(height: 4),
               const Text(
                 '回填结果不会自动修改命理规则或权重；只有在「条例修订」里经回测、由你确认采用的条例才会生效。',
-                style: TextStyle(fontSize: 11, color: Colors.black45),
+                style: TextStyle(fontSize: 11, color: Colors.black54),
               ),
             ],
           ],

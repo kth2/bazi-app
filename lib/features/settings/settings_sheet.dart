@@ -31,6 +31,11 @@ class _AiSettingsSheetState extends State<_AiSettingsSheet> {
   final _baseUrlController = TextEditingController();
   bool _loaded = false;
   bool _fetchingModels = false;
+  bool _showKey = false;
+  bool _testing = false;
+
+  /// Result of 测试连接: whether it worked, and what to show.
+  (bool, String)? _testResult;
 
   static const _providerLabels = {
     'gemini': 'Gemini',
@@ -92,6 +97,7 @@ class _AiSettingsSheetState extends State<_AiSettingsSheet> {
     setState(() {
       _stashControllers(); // keep what was typed for the previous provider
       _provider = p;
+      _testResult = null;
       _syncControllers();
     });
   }
@@ -145,6 +151,27 @@ class _AiSettingsSheetState extends State<_AiSettingsSheet> {
     }
   }
 
+  /// Sends one tiny request, so a wrong key is found here and not after
+  /// waiting for an analysis.
+  Future<void> _test() async {
+    setState(() {
+      _testing = true;
+      _testResult = null;
+    });
+    (bool, String) result;
+    try {
+      await AiService().complete('只回复一个字：好', _currentSettings());
+      result = (true, '连接正常，可以使用。');
+    } catch (e) {
+      result = (false, '$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _testing = false;
+      _testResult = result;
+    });
+  }
+
   Future<void> _save() async {
     await _currentSettings().save();
     if (mounted) Navigator.of(context).pop();
@@ -181,9 +208,14 @@ class _AiSettingsSheetState extends State<_AiSettingsSheet> {
                     segments: [
                       for (final p in kAiProviders)
                         ButtonSegment(
-                            value: p, label: Text(_providerLabels[p]!)),
+                            value: p,
+                            // One line always: 「Gemi/ni」 on a phone.
+                            label: FittedBox(
+                                child: Text(_providerLabels[p]!,
+                                    maxLines: 1))),
                     ],
                     selected: {_provider},
+                    showSelectedIcon: false,
                     onSelectionChanged: (s) => _onProviderChanged(s.first),
                     style: const ButtonStyle(
                       visualDensity: VisualDensity.compact,
@@ -208,9 +240,17 @@ class _AiSettingsSheetState extends State<_AiSettingsSheet> {
                   ],
                   TextField(
                     controller: _keyController,
-                    obscureText: true,
+                    obscureText: !_showKey,
                     decoration: InputDecoration(
                       labelText: '${_providerLabels[_provider]} API Key',
+                      suffixIcon: IconButton(
+                        icon: Icon(_showKey
+                            ? Icons.visibility_off_outlined
+                            : Icons.visibility_outlined),
+                        tooltip: _showKey ? '隐藏 Key' : '显示 Key',
+                        onPressed: () =>
+                            setState(() => _showKey = !_showKey),
+                      ),
                     ),
                   ),
                   const SizedBox(height: 12),
@@ -243,7 +283,23 @@ class _AiSettingsSheetState extends State<_AiSettingsSheet> {
                             ),
                     ],
                   ),
-                  const SizedBox(height: 20),
+                  const SizedBox(height: 16),
+                  if (_testResult case (final ok, final message)?) ...[
+                    Text(message,
+                        style: TextStyle(
+                            fontSize: 13,
+                            color: ok
+                                ? const Color(0xFF2E7D32)
+                                : kPrimaryRed)),
+                    const SizedBox(height: 8),
+                  ],
+                  OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                        minimumSize: const Size.fromHeight(48)),
+                    onPressed: _testing ? null : _test,
+                    child: Text(_testing ? '测试中…' : '测试连接'),
+                  ),
+                  const SizedBox(height: 8),
                   FilledButton(onPressed: _save, child: const Text('保存')),
                 ],
               ),

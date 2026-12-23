@@ -147,9 +147,9 @@ class BaziAnalysisService {
           ChartResult chart, List<Rule> rules, DecadeData decade) =>
       _analyze(chart, rules, decade: decade, year: null);
 
-  /// 流年分析 (with its 大运 context).
+  /// 流年分析 (with its 大运 context; null before 起运).
   Future<ScopedAnalysis> analyzeLiuNian(ChartResult chart, List<Rule> rules,
-          DecadeData decade, FlowYearData year) =>
+          DecadeData? decade, FlowYearData year) =>
       _analyze(chart, rules, decade: decade, year: year);
 
   /// 流月分析 (with its 大运/流年 context) — month-level event forecast.

@@ -28,6 +28,102 @@ class _ChartPageState extends ConsumerState<ChartPage> {
   List<FlowMonthData> _flowMonths = [];
   List<FlowDayData> _flowDays = [];
 
+  final _decadeScroll = ScrollController();
+  final _yearScroll = ScrollController();
+
+  /// Chip width plus its margin, for bringing a selection into view.
+  static const double _chipExtent = 84;
+
+  /// The 干支 year now in force. It turns over at 立春, not on 1 January.
+  static final int _thisYear = () {
+    final now = DateTime.now();
+    final beforeLiChun = now.month == 1 || (now.month == 2 && now.day < 4);
+    return beforeLiChun ? now.year - 1 : now.year;
+  }();
+
+  @override
+  void initState() {
+    super.initState();
+    // Open on where the person is now, not on their childhood.
+    final result = ref.read(chartResultProvider);
+    if (result != null) _goToYear(result, _thisYear);
+  }
+
+  @override
+  void dispose() {
+    _decadeScroll.dispose();
+    _yearScroll.dispose();
+    super.dispose();
+  }
+
+  /// Selects [year] and the 大运 holding it. False when no 大运 covers it.
+  bool _goToYear(ChartResult result, int year) {
+    for (final d in result.decades) {
+      final years = ChartService.flowYearsOf(result, d);
+      final y = years.where((f) => f.year == year).firstOrNull;
+      if (y == null) continue;
+      _selectDecade(result, d);
+      _selectYear(result, y);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _reveal(_decadeScroll, result.decades.indexOf(d));
+        _reveal(_yearScroll, years.indexOf(y));
+      });
+      return true;
+    }
+    return false;
+  }
+
+  void _reveal(ScrollController c, int index) {
+    if (!c.hasClients) return;
+    // One chip of lead-in, so it is clear there is more to the left.
+    c.jumpTo(((index - 1) * _chipExtent)
+        .clamp(0, c.position.maxScrollExtent)
+        .toDouble());
+  }
+
+  Future<void> _askYear(ChartResult result) async {
+    final controller = TextEditingController();
+    final year = await showDialog<int>(
+      context: context,
+      builder: (ctx) {
+        void done() =>
+            Navigator.pop(ctx, int.tryParse(controller.text.trim()));
+        return AlertDialog(
+          title: const Text('跳到哪一年？'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(hintText: '例如 2009'),
+            onSubmitted: (_) => done(),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消')),
+            TextButton(onPressed: done, child: const Text('跳转')),
+          ],
+        );
+      },
+    );
+    if (year == null || !mounted) return;
+    if (_goToYear(result, year)) return;
+    final first = result.decades.first.startYear;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(year < first ? '$year 年还没起运（$first 年起运）' : '$year 年超出范围')));
+  }
+
+  void _openAi({
+    DecadeData? decade,
+    FlowYearData? year,
+    FlowMonthData? month,
+    FlowDayData? day,
+  }) =>
+      Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => AiAnalysisPage(
+            decade: decade, year: year, month: month, day: day),
+      ));
+
   void _selectDecade(ChartResult result, DecadeData d) {
     setState(() {
       _selectedDecade = d;
@@ -88,37 +184,60 @@ class _ChartPageState extends ConsumerState<ChartPage> {
           _buildBirthInfoCard(result),
           const SizedBox(height: 12),
           FilledButton.icon(
-            icon: const Icon(Icons.auto_stories),
-            label: const Text('命理分析'),
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const AnalysisPage()),
-            ),
+            icon: const Icon(Icons.auto_awesome),
+            label: const Text('AI 解读与提问'),
+            onPressed: _openAi,
           ),
           const SizedBox(height: 8),
-          OutlinedButton.icon(
-            icon: const Icon(Icons.timeline),
-            label: const Text('人生时间线（0-120 岁）'),
-            style: OutlinedButton.styleFrom(
-              minimumSize: const Size.fromHeight(48),
-            ),
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const TimelinePage()),
-            ),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  icon: const Icon(Icons.auto_stories, size: 18),
+                  label: const Text('命理条文'),
+                  style: OutlinedButton.styleFrom(
+                      minimumSize: const Size.fromHeight(48)),
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const AnalysisPage()),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  icon: const Icon(Icons.timeline, size: 18),
+                  label: const Text('人生时间线'),
+                  style: OutlinedButton.styleFrom(
+                      minimumSize: const Size.fromHeight(48)),
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const TimelinePage()),
+                  ),
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 12),
           _buildPillarsCard(result),
+          const SizedBox(height: 12),
+          _buildLuckCard(result),
           const SizedBox(height: 12),
           _buildElementCard(result),
           if (result.interactions.isNotEmpty) ...[
             const SizedBox(height: 12),
             _buildInteractionsCard(result),
           ],
-          const SizedBox(height: 12),
-          _buildLuckCard(result),
           const SizedBox(height: 24),
         ],
       ),
     );
+  }
+
+  /// 「出生后 8年 4个月 3天 6小时 6分钟 38 秒 交运」 → 「出生后8年4个月3天交运」.
+  /// Hours and seconds are false precision here: a birth time is rarely known
+  /// to the minute, and one minute already moves this by hours.
+  static String _qiYunText(String raw) {
+    final m = RegExp(r'^(.*?天)').firstMatch(raw);
+    return m == null ? raw : '${m[1]!.replaceAll(' ', '')}交运';
   }
 
   Widget _buildBirthInfoCard(ChartResult r) {
@@ -136,7 +255,7 @@ class _ChartPageState extends ConsumerState<ChartPage> {
             Text('公历：${r.solarDate}'),
             Text('真太阳时：${r.trueSolarTime}'),
             Text(r.lunarDate),
-            Text('${r.qiYunDescription}，大运${r.daYunForward ? "顺行" : "逆行"}'),
+            Text('${_qiYunText(r.qiYunDescription)}，大运${r.daYunForward ? "顺行" : "逆行"}'),
             Text('命宫 ${r.mingGong} · 身宫 ${r.shenGong} · 胎元 ${r.taiYuan} · '
                 '空亡 ${r.kongWang.join("")}'),
           ],
@@ -338,20 +457,38 @@ class _ChartPageState extends ConsumerState<ChartPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('大运',
-                style: Theme.of(context)
-                    .textTheme
-                    .titleMedium
-                    ?.copyWith(color: kPrimaryRed, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: Text('大运 · 流年',
+                      style: Theme.of(context)
+                          .textTheme
+                          .titleMedium
+                          ?.copyWith(
+                              color: kPrimaryRed,
+                              fontWeight: FontWeight.w600)),
+                ),
+                TextButton(
+                  onPressed: () => _goToYear(r, _thisYear),
+                  child: const Text('今年'),
+                ),
+                TextButton.icon(
+                  onPressed: () => _askYear(r),
+                  icon: const Icon(Icons.search, size: 18),
+                  label: const Text('按年份'),
+                ),
+              ],
+            ),
             SizedBox(
               height: 96,
               child: ListView(
+                controller: _decadeScroll,
                 scrollDirection: Axis.horizontal,
                 children: [
                   for (final d in r.decades)
                     _luckChip(
                       selected: _selectedDecade?.index == d.index,
+                      now: d.startYear <= _thisYear && _thisYear < d.endYear,
                       onTap: () => _selectDecade(r, d),
                       lines: [
                         '${d.startAge}-${d.endAge}岁',
@@ -385,11 +522,13 @@ class _ChartPageState extends ConsumerState<ChartPage> {
               SizedBox(
                 height: 96,
                 child: ListView(
+                  controller: _yearScroll,
                   scrollDirection: Axis.horizontal,
                   children: [
                     for (final y in _flowYears)
                       _luckChip(
                         selected: _selectedYear?.year == y.year,
+                        now: y.year == _thisYear,
                         onTap: () => _selectYear(r, y),
                         lines: ['${y.year}', y.ganZhi, '${y.age}岁 ${y.ganShiShen}'],
                         big: 1,
@@ -531,6 +670,7 @@ class _ChartPageState extends ConsumerState<ChartPage> {
 
   Widget _luckChip({
     required bool selected,
+    bool now = false,
     required VoidCallback onTap,
     required List<String> lines,
     required int big, // index of the line to emphasize (ganzhi)
@@ -544,7 +684,9 @@ class _ChartPageState extends ConsumerState<ChartPage> {
         decoration: BoxDecoration(
           color: selected ? kPrimaryRed : Colors.white,
           border: Border.all(
-            color: selected ? kPrimaryRed : kInkBlack.withValues(alpha: 0.15),
+            color: selected || now
+                ? kPrimaryRed
+                : kInkBlack.withValues(alpha: 0.15),
           ),
           borderRadius: BorderRadius.circular(12),
         ),
@@ -553,7 +695,8 @@ class _ChartPageState extends ConsumerState<ChartPage> {
           children: [
             for (var i = 0; i < lines.length; i++)
               Text(
-                lines[i],
+                i == 0 && now ? '今 ${lines[i]}' : lines[i],
+                maxLines: 1,
                 style: TextStyle(
                   fontSize: i == big ? 17 : 11,
                   fontWeight: i == big ? FontWeight.w700 : FontWeight.w400,
@@ -561,7 +704,7 @@ class _ChartPageState extends ConsumerState<ChartPage> {
                       ? kPaperCream
                       : (i == big
                           ? kInkBlack
-                          : kInkBlack.withValues(alpha: 0.55)),
+                          : kInkBlack.withValues(alpha: 0.65)),
                 ),
               ),
           ],
